@@ -1,0 +1,290 @@
+package controllers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	settingssvc "github.com/aoagents/agent-orchestrator/backend/internal/service/settings"
+	"github.com/aoagents/agent-orchestrator/backend/pkg/skillbridge"
+)
+
+type hibernationSettingsService struct {
+	SettingsService
+	enabled bool
+	calls   int
+}
+
+func (s *hibernationSettingsService) SetChatHibernationEnabled(_ context.Context, enabled bool) (settingssvc.Snapshot, error) {
+	s.enabled = enabled
+	s.calls++
+	return settingssvc.Snapshot{ChatHibernationEnabled: enabled}, nil
+}
+func (s *hibernationSettingsService) ChatHarnesses([]domain.AgentHarness) []domain.AgentHarness {
+	return nil
+}
+func (s *hibernationSettingsService) Offering() settingssvc.Offering { return settingssvc.Offering{} }
+
+func TestSettingsChatHibernationRequiresBoolean(t *testing.T) {
+	svc := &hibernationSettingsService{}
+	c := &SettingsController{Svc: svc}
+	for _, body := range []string{`{}`, `{"enabled":null}`, `{"enabled":"true"}`} {
+		w := httptest.NewRecorder()
+		c.setChatHibernation(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/chat-hibernation", strings.NewReader(body)))
+		if w.Code != http.StatusBadRequest || svc.calls != 0 {
+			t.Fatalf("body=%s status=%d calls=%d", body, w.Code, svc.calls)
+		}
+	}
+	for _, enabled := range []bool{true, false} {
+		body := `{"enabled":false}`
+		if enabled {
+			body = `{"enabled":true}`
+		}
+		w := httptest.NewRecorder()
+		c.setChatHibernation(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/chat-hibernation", strings.NewReader(body)))
+		var got SettingsResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || got.ChatHibernationEnabled != enabled {
+			t.Fatalf("body=%s status=%d response=%+v err=%v", body, w.Code, got, err)
+		}
+	}
+}
+
+type skillSharingSettingsService struct {
+	hibernationSettingsService
+	sharing bool
+}
+
+func (s *skillSharingSettingsService) SetSkillSharing(_ context.Context, enabled bool) (settingssvc.Snapshot, error) {
+	s.sharing = enabled
+	s.calls++
+	return settingssvc.Snapshot{}, nil
+}
+
+func TestSettingsSkillSharingRequiresBoolean(t *testing.T) {
+	svc := &skillSharingSettingsService{}
+	c := &SettingsController{Svc: svc}
+	patch := func(body string) int {
+		w := httptest.NewRecorder()
+		c.setSkillSharing(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/skill-sharing", strings.NewReader(body)))
+		return w.Code
+	}
+	for _, body := range []string{`{}`, `{"enabled":null}`, `{"enabled":"true"}`} {
+		if code := patch(body); code != http.StatusBadRequest || svc.calls != 0 {
+			t.Fatalf("body=%s status=%d calls=%d", body, code, svc.calls)
+		}
+	}
+	for _, enabled := range []bool{true, false} {
+		if code := patch(`{"enabled":` + strconv.FormatBool(enabled) + `}`); code != http.StatusOK || svc.sharing != enabled {
+			t.Fatalf("enabled=%v status=%d stored=%v", enabled, code, svc.sharing)
+		}
+	}
+}
+
+func (s *skillSharingSettingsService) Get(context.Context) (settingssvc.Snapshot, error) {
+	return settingssvc.Snapshot{SkillSharing: s.sharing}, nil
+}
+
+func TestLocalSkillsListWhatTheyPackAndKeepUnreadableOnes(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	skills := filepath.Join(home, ".claude", "skills")
+	for folder, doc := range map[string]string{
+		"deploy": "---\nname: deploy\ndescription: Deploys.\n---\nRun it.\n",
+		"broken": "no frontmatter",
+	} {
+		if err := os.MkdirAll(filepath.Join(skills, folder), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skills, folder, "SKILL.md"), []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(skills, "deploy", ".env"), []byte("TOKEN=x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	router := chi.NewRouter()
+	(&SettingsController{Svc: &skillSharingSettingsService{}, DataDir: t.TempDir()}).Register(router)
+	get := func(target string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+		return w
+	}
+	var list LocalSkillsResponse
+	if w := get("/settings/cloud-skills/local"); json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Skills) != 1 ||
+		list.Skills[0].Folder != "deploy" || list.Skills[0].Files != 1 || len(list.Device) != 32 {
+		t.Fatalf("list = %s", w.Body.String())
+	}
+	if len(list.Unreadable) != 1 || list.Unreadable[0].Folder != "broken" {
+		t.Fatalf("unreadable = %+v", list.Unreadable)
+	}
+	var again LocalSkillsResponse
+	if w := get("/settings/cloud-skills/local"); json.Unmarshal(w.Body.Bytes(), &again) != nil || again.Device != list.Device {
+		t.Fatalf("device changed: %s", w.Body.String())
+	}
+	w := get("/settings/cloud-skills/local/deploy/bundle")
+	info, err := skillbridge.ReadBundle(bytes.NewReader(w.Body.Bytes()), skillbridge.BundleLimits)
+	if w.Code != http.StatusOK || err != nil || info.Hash != list.Skills[0].Hash || w.Header().Get(localSkillHashHeader) != info.Hash {
+		t.Fatalf("bundle = %d %v %+v", w.Code, err, info)
+	}
+	if w := get("/settings/cloud-skills/local/broken/bundle"); w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), home) {
+		t.Fatalf("broken bundle = %d %s", w.Code, w.Body.String())
+	}
+}
+
+type canvasSettingsService struct {
+	hibernationSettingsService
+	canvas bool
+}
+
+func (s *canvasSettingsService) SetCanvas(_ context.Context, enabled bool) (settingssvc.Snapshot, error) {
+	s.canvas = enabled
+	s.calls++
+	return settingssvc.Snapshot{Canvas: enabled}, nil
+}
+
+func TestSettingsCanvasRequiresBoolean(t *testing.T) {
+	svc := &canvasSettingsService{}
+	c := &SettingsController{Svc: svc}
+	patch := func(body string) int {
+		w := httptest.NewRecorder()
+		c.setCanvas(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/canvas", strings.NewReader(body)))
+		return w.Code
+	}
+	for _, body := range []string{`{}`, `{"enabled":null}`, `{"enabled":"true"}`} {
+		if code := patch(body); code != http.StatusBadRequest || svc.calls != 0 {
+			t.Fatalf("body=%s status=%d calls=%d", body, code, svc.calls)
+		}
+	}
+	for _, enabled := range []bool{true, false} {
+		if code := patch(`{"enabled":` + strconv.FormatBool(enabled) + `}`); code != http.StatusOK || svc.canvas != enabled {
+			t.Fatalf("enabled=%v status=%d stored=%v", enabled, code, svc.canvas)
+		}
+	}
+}
+
+type versionRefreshSettingsService struct {
+	hibernationSettingsService
+	refresh bool
+}
+
+func (s *versionRefreshSettingsService) SetVersionRefresh(_ context.Context, enabled bool) (settingssvc.Snapshot, error) {
+	s.refresh = enabled
+	s.calls++
+	return settingssvc.Snapshot{VersionRefresh: enabled}, nil
+}
+
+func TestSettingsVersionRefreshRequiresBoolean(t *testing.T) {
+	svc := &versionRefreshSettingsService{}
+	c := &SettingsController{Svc: svc}
+	for _, body := range []string{`{}`, `{"enabled":null}`, `{"enabled":"false"}`} {
+		w := httptest.NewRecorder()
+		c.setVersionRefresh(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/version-refresh", strings.NewReader(body)))
+		if w.Code != http.StatusBadRequest || svc.calls != 0 {
+			t.Fatalf("body=%s status=%d calls=%d", body, w.Code, svc.calls)
+		}
+	}
+	w := httptest.NewRecorder()
+	c.setVersionRefresh(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/version-refresh", strings.NewReader(`{"enabled":false}`)))
+	var got SettingsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || got.VersionRefresh || svc.refresh {
+		t.Fatalf("status=%d response=%+v err=%v", w.Code, got, err)
+	}
+}
+
+type computerUseSettingsService struct {
+	hibernationSettingsService
+	computerUse bool
+}
+
+func (s *computerUseSettingsService) SetComputerUse(_ context.Context, enabled bool) (settingssvc.Snapshot, error) {
+	s.computerUse = enabled
+	s.calls++
+	return settingssvc.Snapshot{ComputerUse: enabled}, nil
+}
+
+func TestSettingsComputerUseRequiresBoolean(t *testing.T) {
+	svc := &computerUseSettingsService{}
+	c := &SettingsController{Svc: svc}
+	for _, body := range []string{`{}`, `{"enabled":null}`, `{"enabled":"true"}`} {
+		w := httptest.NewRecorder()
+		c.setComputerUse(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/computer-use", strings.NewReader(body)))
+		if w.Code != http.StatusBadRequest || svc.calls != 0 {
+			t.Fatalf("body=%s status=%d calls=%d", body, w.Code, svc.calls)
+		}
+	}
+	w := httptest.NewRecorder()
+	c.setComputerUse(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/computer-use", strings.NewReader(`{"enabled":true}`)))
+	var got SettingsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || !got.ComputerUse || !svc.computerUse {
+		t.Fatalf("status=%d response=%+v err=%v", w.Code, got, err)
+	}
+}
+
+type retentionSettingsService struct {
+	hibernationSettingsService
+	days int
+}
+
+func (s *retentionSettingsService) SetSessionRetentionDays(_ context.Context, days int) (settingssvc.Snapshot, error) {
+	s.days = days
+	s.calls++
+	return settingssvc.Snapshot{SessionRetentionDays: days}, nil
+}
+
+func TestSettingsSessionRetentionRequiresDays(t *testing.T) {
+	svc := &retentionSettingsService{}
+	c := &SettingsController{Svc: svc}
+	for _, body := range []string{`{}`, `{"days":null}`, `{"days":"30"}`} {
+		w := httptest.NewRecorder()
+		c.setSessionRetention(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/session-retention", strings.NewReader(body)))
+		if w.Code != http.StatusBadRequest || svc.calls != 0 {
+			t.Fatalf("body=%s status=%d calls=%d", body, w.Code, svc.calls)
+		}
+	}
+	w := httptest.NewRecorder()
+	c.setSessionRetention(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/session-retention", strings.NewReader(`{"days":30}`)))
+	var got SettingsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || got.SessionRetentionDays != 30 || svc.days != 30 {
+		t.Fatalf("status=%d response=%+v err=%v", w.Code, got, err)
+	}
+}
+
+type commitAttributionSettingsService struct {
+	hibernationSettingsService
+	commitAttribution bool
+}
+
+func (s *commitAttributionSettingsService) SetCommitAttribution(_ context.Context, enabled bool) (settingssvc.Snapshot, error) {
+	s.commitAttribution = enabled
+	s.calls++
+	return settingssvc.Snapshot{CommitAttribution: enabled}, nil
+}
+
+func TestSettingsCommitAttributionRequiresBoolean(t *testing.T) {
+	svc := &commitAttributionSettingsService{}
+	c := &SettingsController{Svc: svc}
+	for _, body := range []string{`{}`, `{"enabled":null}`, `{"enabled":"true"}`} {
+		w := httptest.NewRecorder()
+		c.setCommitAttribution(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/commit-attribution", strings.NewReader(body)))
+		if w.Code != http.StatusBadRequest || svc.calls != 0 {
+			t.Fatalf("body=%s status=%d calls=%d", body, w.Code, svc.calls)
+		}
+	}
+	w := httptest.NewRecorder()
+	c.setCommitAttribution(w, httptest.NewRequest(http.MethodPatch, "/api/v1/settings/commit-attribution", strings.NewReader(`{"enabled":true}`)))
+	var got SettingsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || !got.CommitAttribution || !svc.commitAttribution {
+		t.Fatalf("status=%d response=%+v err=%v", w.Code, got, err)
+	}
+}
